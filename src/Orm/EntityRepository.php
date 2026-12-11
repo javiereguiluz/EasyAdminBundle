@@ -180,12 +180,37 @@ final readonly class EntityRepository implements EntityRepositoryInterface, Nest
 
         // array union preserves keys from the left operand, so customSort wins
         // over defaultSort for the same property — same precedence as SearchDto::getSort()
-        foreach ($validatedCustomSort + $searchDto->getDefaultSort() as $sortProperty => $sortOrder) {
-            $this->applyOrderClause($queryBuilder, $entityDto, $fields, $sortProperty, $sortOrder);
+        $sort = $validatedCustomSort + $searchDto->getDefaultSort();
+        $tieBreaker = [];
+        foreach ($sort as $sortProperty => $sortOrder) {
+            if (isset($tieBreaker[$sortProperty])) {
+                continue;
+            }
+
+            $identifier = $this->applyOrderClause($queryBuilder, $entityDto, $fields, $sortProperty, $sortOrder);
+            if (null === $identifier) {
+                continue;
+            }
+
+            // an id sorted explicitly doesn't need a tie-breaker. However, when the collection comes
+            // from customSort, an id that is only in defaultSort is ignored, so that reversing
+            // the order of the collection also reverses the order of its ties
+            $explicitSort = isset($validatedCustomSort[$sortProperty]) ? $validatedCustomSort : $sort;
+            if (!isset($explicitSort[$identifier])) {
+                $tieBreaker[$identifier] ??= $sortOrder;
+            }
+        }
+
+        // sorting by the unique id earlier would make subsequent sort columns ineffective
+        foreach ($tieBreaker as $property => $order) {
+            $queryBuilder->addOrderBy('entity.'.$property, $this->normalizeSortOrder($order));
         }
     }
 
-    private function applyOrderClause(QueryBuilder $queryBuilder, EntityDto $entityDto, FieldCollection $fields, string $sortProperty, string $sortOrder): void
+    /**
+     * @return string|null the identifier to use as a tie-breaker when sorting by collection size
+     */
+    private function applyOrderClause(QueryBuilder $queryBuilder, EntityDto $entityDto, FieldCollection $fields, string $sortProperty, string $sortOrder): ?string
     {
         $sortOrder = $this->normalizeSortOrder($sortOrder);
         $sortFieldIsDoctrineAssociation = $this->isAssociation($entityDto, $sortProperty);
@@ -209,7 +234,7 @@ final readonly class EntityRepository implements EntityRepositoryInterface, Nest
                 $resolvedProperty = $this->resolveNestedAssociations($queryBuilder, $entityDto, $pathToResolve, $pathEndsInAssociation);
                 $queryBuilder->addOrderBy($resolvedProperty->getEntityAlias().'.'.$resolvedProperty->getPropertyName(), $sortOrder);
 
-                return;
+                return null;
             }
 
             // check if join has been added once before.
@@ -229,38 +254,43 @@ final readonly class EntityRepository implements EntityRepositoryInterface, Nest
                 /** @var EntityManagerInterface $entityManager */
                 $entityManager = $this->doctrine->getManagerForClass($entityDto->getFqcn());
                 $countQueryBuilder = $entityManager->createQueryBuilder();
+                $subQueryAlias = 'subQueryEntity_'.$sortProperty;
+                $countAlias = 'sub_query_sort_'.$sortProperty;
 
                 if (ClassMetadata::MANY_TO_MANY === $entityDto->getClassMetadata()->getAssociationMapping($sortProperty)['type']) {
                     // many-to-many relation
                     $countQueryBuilder
-                        ->select($queryBuilder->expr()->count('subQueryEntity'))
-                        ->from($entityDto->getFqcn(), 'subQueryEntity')
-                        ->join(sprintf('subQueryEntity.%s', $sortProperty), 'relatedEntity')
-                        ->where('subQueryEntity = entity');
+                        ->select($queryBuilder->expr()->count($subQueryAlias))
+                        ->from($entityDto->getFqcn(), $subQueryAlias)
+                        ->join($subQueryAlias.'.'.$sortProperty, 'relatedEntity_'.$sortProperty)
+                        ->where($subQueryAlias.' = entity');
                 } else {
                     // one-to-many relation
                     $countQueryBuilder
-                        ->select($queryBuilder->expr()->count('subQueryEntity'))
-                        ->from($entityDto->getClassMetadata()->getAssociationTargetClass($sortProperty), 'subQueryEntity')
-                        ->where(sprintf('subQueryEntity.%s = entity', $entityDto->getClassMetadata()->getAssociationMapping($sortProperty)['mappedBy']));
+                        ->select($queryBuilder->expr()->count($subQueryAlias))
+                        ->from($entityDto->getClassMetadata()->getAssociationTargetClass($sortProperty), $subQueryAlias)
+                        ->where(sprintf('%s.%s = entity', $subQueryAlias, $entityDto->getClassMetadata()->getAssociationMapping($sortProperty)['mappedBy']));
                 }
 
-                $queryBuilder->addSelect(sprintf('(%s) as HIDDEN sub_query_sort', $countQueryBuilder->getDQL()));
-                $queryBuilder->addOrderBy('sub_query_sort', $sortOrder);
-                $queryBuilder->addOrderBy('entity.'.$entityDto->getClassMetadata()->getSingleIdentifierFieldName(), $sortOrder);
+                $queryBuilder->addSelect(sprintf('(%s) as HIDDEN %s', $countQueryBuilder->getDQL(), $countAlias));
+                $queryBuilder->addOrderBy($countAlias, $sortOrder);
+
+                return $entityDto->getClassMetadata()->getSingleIdentifierFieldName();
+            }
+
+            $field = $fields->getByProperty($sortProperty);
+            $associationSortProperty = $field?->getCustomOption(AssociationField::OPTION_SORT_PROPERTY);
+
+            if (null === $associationSortProperty) {
+                $queryBuilder->addOrderBy('entity.'.$sortProperty, $sortOrder);
             } else {
-                $field = $fields->getByProperty($sortProperty);
-                $associationSortProperty = $field?->getCustomOption(AssociationField::OPTION_SORT_PROPERTY);
-
-                if (null === $associationSortProperty) {
-                    $queryBuilder->addOrderBy('entity.'.$sortProperty, $sortOrder);
-                } else {
-                    $queryBuilder->addOrderBy($sortProperty.'.'.$associationSortProperty, $sortOrder);
-                }
+                $queryBuilder->addOrderBy($sortProperty.'.'.$associationSortProperty, $sortOrder);
             }
         } else {
             $queryBuilder->addOrderBy('entity.'.$sortProperty, $sortOrder);
         }
+
+        return null;
     }
 
     private function normalizeSortOrder(string $sortOrder): \SortDirection|string
